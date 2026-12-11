@@ -9,7 +9,7 @@ SO := build/libpulse_solver.so
 
 .PHONY: all lib shared bench service unit test e2e clean run-service
 
-all: $(LIB) bench/pulse_bench service/pulse_service tests/test_solver
+all: $(LIB) bench/pulse_bench service/pulse_service service/pulse_guard tests/test_solver
 
 build:
 	mkdir -p build
@@ -32,7 +32,11 @@ shared: $(SO)
 bench/pulse_bench: bench/bench.cpp $(LIB)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(LIB) -o $@
 
-service/pulse_service: service/server.cpp $(LIB)
+service/pulse_service: service/server.cpp service/guard_manager.cpp service/guard_manager.h service/http_util.h $(LIB)
+	$(CXX) $(CXXFLAGS) $(INC) service/server.cpp service/guard_manager.cpp $(LIB) -o $@
+
+# Linux ELF launcher + detached verifier worker (one binary, two roles).
+service/pulse_guard: service/pulse_guard.cpp $(LIB)
 	$(CXX) $(CXXFLAGS) $(INC) $< $(LIB) -o $@
 
 tests/test_solver: tests/test_solver.cpp $(LIB)
@@ -58,4 +62,4 @@ run-service: service/pulse_service
 	PORT=$(PORT) ./service/pulse_service
 
 clean:
-	rm -rf build bench/pulse_bench service/pulse_service tests/test_solver
+	rm -rf build bench/pulse_bench service/pulse_service service/pulse_guard tests/test_solver

@@ -34,4 +34,7 @@ curl -fsS "${BASE}/healthz" | grep -q '"status":"ok"'
 echo "==> Python end-to-end API tests"
 python3 -I tests/test_api.py --base-url "${BASE}"
 
+echo "==> Python table-guard verification API tests"
+python3 -I tests/test_guard_api.py --base-url "${BASE}"
+
 echo "==> ALL CHECKS PASSED"

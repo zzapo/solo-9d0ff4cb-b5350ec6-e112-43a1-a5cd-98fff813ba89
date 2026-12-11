@@ -15,6 +15,7 @@ C++ solving library; this client only speaks the JSON HTTP API.
 import argparse
 import json
 import sys
+import urllib.parse
 import urllib.request
 
 
@@ -53,6 +54,29 @@ class PulseClient:
                           {"delay": delay, "table": list(table),
                            "target": list(target)})
 
+    # ---- table-guard verification API ----
+    def guard_verify(self, delay, target, range_mv, verify_delays,
+                     period=None, pause_before_last=False, abort_at_gear=0):
+        payload = {
+            "delay": delay,
+            "target": list(target),
+            "range_mv": range_mv,
+            "period": period if period is not None else len(target),
+            "verify_delays": list(verify_delays),
+            "pause_before_last": bool(pause_before_last),
+            "abort_at_gear": int(abort_at_gear),
+        }
+        return self._call("POST", "/api/v1/guard/verify", payload)
+
+    def guard_status(self, job_id=""):
+        path = "/api/v1/guard/status"
+        if job_id:
+            path += "?job_id=" + urllib.parse.quote(job_id)
+        return self._call("GET", path)
+
+    def guard_resume(self, job_id=""):
+        return self._call("POST", "/api/v1/guard/resume", {"job_id": job_id})
+
 
 def _parse_ints(s):
     return [int(x) for x in s.split(",") if x.strip() != ""]
@@ -80,6 +104,24 @@ def main(argv=None):
     ins.add_argument("--table", required=True)
     ins.add_argument("--target", required=True)
 
+    gv = sub.add_parser("guard-verify",
+                        help="start a detached table-guard verification")
+    gv.add_argument("--delay", type=int, required=True)
+    gv.add_argument("--period", type=int, default=None)
+    gv.add_argument("--target", required=True, help="comma-separated integer mV")
+    gv.add_argument("--range", type=int, required=True, help="symmetric +/- mV")
+    gv.add_argument("--verify-delays", required=True,
+                    help="1..8 comma-separated branch delays to verify")
+    gv.add_argument("--pause-before-last", action="store_true")
+    gv.add_argument("--abort-at-gear", type=int, default=0,
+                    help="1-based gear that raises a real SIGABRT (0 = never)")
+
+    gs = sub.add_parser("guard-status", help="query a guard verification job")
+    gs.add_argument("--job-id", default="")
+
+    gr = sub.add_parser("guard-resume", help="release a paused guard job")
+    gr.add_argument("--job-id", default="")
+
     args = ap.parse_args(argv)
     cli = PulseClient(args.base_url)
     if args.cmd == "health":
@@ -94,6 +136,16 @@ def main(argv=None):
     elif args.cmd == "install":
         out = cli.install(args.delay, _parse_ints(args.table),
                           _parse_ints(args.target))
+    elif args.cmd == "guard-verify":
+        out = cli.guard_verify(
+            args.delay, _parse_ints(args.target), args.range,
+            _parse_ints(args.verify_delays), period=args.period,
+            pause_before_last=args.pause_before_last,
+            abort_at_gear=args.abort_at_gear)
+    elif args.cmd == "guard-status":
+        out = cli.guard_status(args.job_id)
+    elif args.cmd == "guard-resume":
+        out = cli.guard_resume(args.job_id)
     print(json.dumps(out, ensure_ascii=False, indent=2))
     return 0
 

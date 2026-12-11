@@ -21,9 +21,13 @@ bench/
   bench.cpp             # 台架程序：直接链接 C++ 库，跑全部锚点 + 性质检查（27 项）
 service/
   server.cpp            # 零依赖 C++ HTTP/1.1 编表服务（BSD socket，链接求解库）
+  guard_manager.h/.cpp  # 护表核验管理：双 fork 脱钩、代次过期判定、收割与生效
+  pulse_guard.cpp       # Linux ELF 启动器 + 脱钩核验进程（一个二进制两种角色）
+  http_util.h           # 服务端共享的极简 JSON 请求/响应工具
 tests/
   test_solver.cpp       # C++ 单元测试（make unit，16 项）
   test_api.py           # Python 标准库 HTTP 端到端测试（25 项，python3 -I 可跑）
+  test_guard_api.py     # 护表核验 API 端到端测试（49 项，python3 -I 可跑）
 client/
   pulse_client.py       # 可选 Python 客户端 / CLI
 scripts/
@@ -101,11 +105,12 @@ make all            # 静态库 + 台架 + 服务 + C++ 单元测试
 make unit           # 16 项 C++ 单元测试
 make bench          # 台架程序：27 项检查（含 300 个随机整数精确往返用例）
 make test           # unit + bench
-bash scripts/run_e2e.sh          # 全量：构建 + 单测 + 台架 + 起服务 + 25 项 HTTP e2e
+bash scripts/run_e2e.sh          # 全量：构建 + 单测 + 台架 + 起服务 + 25+49 项 HTTP e2e
 PORT=8080 make run-service       # 直接运行服务（默认 8080）
 ```
 
-实测资源：台架进程峰值 RSS ≈ **3.2 MiB**（Linux ru_maxrss），远低于
+实测资源：台架进程峰值 RSS ≈ **3.2 MiB**（Linux ru_maxrss）；编表服务
+峰值 RSS ≈ **3 MiB**，脱钩核验进程峰值 RSS ≈ **3.5 MiB**，均远低于
 32 MiB 上限；求解矩阵最大 256×256 `long double`，内存 O(N²)。
 
 ## Docker Compose 启动
@@ -170,8 +175,114 @@ curl -s http://127.0.0.1:8080/healthz
 `{"delay":1,"table":[...],"target":[...]}` 直接安装在用表（台架/夹具
 预置用），返回 `{"status":"ok","applied":true,"period":N}`。
 
+## 护表核验 API（换驱动表前的多档延时核验）
+
+背景：旧流程“编译达标即在用”，且随附一个 Linux ELF 启动器拉起后台核验
+进程后立即退 0，在途失配或进程崩溃容易漏判。护表核验把**编译**与**生效**
+解耦：候选表先经 1～8 个延时档的独立后台核验，全部满足条件才替换在用表；
+原接口与求解库行为保持不变。
+
+### 进程模型（ELF 启动器 + 双 fork + sub-reaper）
+
+1. 服务收到核验请求后做**无状态编译**（`pulse::solve`，不触碰在用表）。
+   超量程 / 不可达 / 参数非法时**不启动任何样例**，在用表原样保留。
+2. 编译达标则服务 `fork()` 并 `exec()` 随附的 **Linux ELF 启动器**
+   `service/pulse_guard --launch <spec>`；启动器再 `fork()` 出真正的核验
+   进程（以 `--worker` 重入同一 ELF），经管道回传其 PID 后**立即 `_exit(0)`**。
+3. 核验进程 `setsid()` 脱钩（独立会话、标准流重定向 `/dev/null`），通过
+   原子写（tmp+rename）的状态文件汇报逐档结果；它被服务（以
+   `PR_SET_CHILD_SUBREAPER` 成为 sub-reaper，服务非 PID 1 时同样生效）或
+   PID 1 收养。服务用 `waitpid(WNOHANG)` 收割启动器与核验进程，
+   **完结无僵尸**。
+4. 核验在途期间不占用服务锁，原接口不阻塞，且始终返回**旧在用表**。
+
+### `POST /api/v1/guard/verify`
+
+请求（编译参数与 `/api/v1/compile` 相同，外加核验控制字段）：
+
+```json
+{"delay": 2, "period": 4, "target": [600, 0, 200, 0], "range_mv": 600,
+ "verify_delays": [2, 1],
+ "pause_before_last": false,
+ "abort_at_gear": 0}
+```
+
+- `verify_delays`：1～8 个支路延时档（每个 ∈ [1,32]），逐档对候选表做
+  周期稳态负载仿真并与编译目标比较，阈值 0.01 mV。
+- `pause_before_last`：`true` 时末档开始前挂起，等待
+  `/api/v1/guard/resume` 放行。
+- `abort_at_gear`：1 基档号，核验到该档时抛出**真实 SIGABRT**（信号 6，
+  已禁 core dump）；`0` 表示不触发。
+
+受理响应（尚未生效）：
+
+```json
+{"status":"accepted","job_id":"gv-...","spawned":true,"applied":false,
+ "launcher_pid":839,"verifier_pid":840,"peak_mv":600,"period":4,
+ "candidate_table":[600,0,200,0],"gears":2}
+```
+
+超量程/不可达返回与编译接口一致的 `over_range` / `unreachable`，且
+`spawned=false`、不启样例、不改在用表。
+
+### `GET /api/v1/guard/status?job_id=...`
+
+省略 `job_id` 时返回最近一个任务。字段包括两进程 PID、脱钩后父 PID、
+启动器退出码、核验退出码或终止信号、逐档负载与误差、收割标志与结论：
+
+```json
+{"job_id":"gv-...","state":"failed","status":"failed","spawned":true,
+ "applied":false,"stale":false,
+ "launcher_pid":284,"verifier_pid":285,"orphan_parent_pid":276,
+ "launcher_exit_code":0,"exit_code":2,"term_signal":0,
+ "launcher_reaped":true,"verifier_reaped":true,
+ "all_gears_pass":false,"generation_at_start":1,
+ "gears":[{"index":0,"delay":2,"state":"pass","max_error_mv":0.0,
+           "load_mv":[600,0,200,0]},
+          {"index":1,"delay":1,"state":"fail","max_error_mv":200.0,
+           "load_mv":[400,0,400,0]}]}
+```
+
+`state` 取值：`starting | running | paused | passed | failed | aborted |
+stale | error`。信号终止时 `term_signal` 为信号编号（SIGABRT=6）且
+`exit_code=-1`。服务即使不是 PID 1（sub-reaper）也能完整收割并查询。
+
+### `POST /api/v1/guard/resume`
+
+`{"job_id":"gv-..."}`（可省略 job_id）向挂起任务投递放行标记，末档继续。
+
+### 生效与过期规则
+
+候选表仅在**同时**满足以下条件时才替换在用表，否则保留现表：
+
+1. 全部档位 `max_error_mv ≤ 0.01`；
+2. 核验进程退出码为 0（未被信号杀死）；
+3. 核验期间**没有发生过成功换表**（服务以表代次 `generation` 判定）。
+
+核验途中若原接口（compile/install）成功换入了别的表，则该核验结果标记
+`stale=true`、`state="stale"`，**不覆盖**更新的在用表；核验自身失败/崩溃
+时保留 `failed`/`aborted` 结论并同时置 `stale`。超量程或不可达请求不推进
+代次，不影响在途核验的生效。
+
+### 任务锚点（2 拍表，N=4）
+
+在用 2 拍表 `[100,0,100,0]`，提候选 2 拍表 `[600,0,200,0]`、量程 ±600：
+
+| 用例 | 核验档 / 控制 | 结果 |
+|---|---|---|
+| G1 | `[2,1]` | τ=1 档负载 `[400,0,400,0]` 与目标失配（误差 200 mV），核验退非零，原表保留 |
+| G2 | `[2,1]`，`abort_at_gear=2` | 第 2 档真实 SIGABRT（信号 6），原表保留，无僵尸 |
+| G3 | `[2,4]`，末档前暂停 | 暂停期超量程编译不启样例、不碍生效；放行后两档全过、退 0，候选生效 |
+| G4 | `[2,4]` 暂停期另换新表 | 核验完结标 `stale`，不覆盖新表 |
+
 Python 客户端：
+
 ```bash
+python3 -I client/pulse_client.py guard-verify --base-url http://127.0.0.1:8080 \
+    --delay 2 --target 600,0,200,0 --range 600 --verify-delays 2,1
+python3 -I client/pulse_client.py guard-status
+python3 -I client/pulse_client.py guard-resume
+# 原有接口不变
 python3 -I client/pulse_client.py --base-url http://127.0.0.1:8080 \
   compile --delay 1 --target 700,0,1100,0,300,0,-100,0 --range 1000
 python3 -I client/pulse_client.py query --delay 2
@@ -193,10 +304,12 @@ python3 -I client/pulse_client.py query --delay 2
 ## 验证快照（本机实测）
 
 ```
-tests/test_solver : unit failures=0            (16 项)
-bench/pulse_bench: checks=27 failures=0 BENCH RESULT: PASS
-                   300 integer-exact synthetic round-trip cases pass
-                   bench max RSS = 3.2 MiB
-tests/test_api.py : checks=25 failures=0       (对 18080 端口实服务)
-scripts/run_e2e.sh: ==> ALL CHECKS PASSED
+tests/test_solver  : unit failures=0            (16 项)
+bench/pulse_bench  : checks=27 failures=0 BENCH RESULT: PASS
+                     300 integer-exact synthetic round-trip cases pass
+                     bench max RSS = 3.2 MiB
+tests/test_api.py       : checks=25 failures=0   (原接口回归)
+tests/test_guard_api.py : checks=49 failures=0   (护表核验全场景)
+                     service RSS ≈ 3 MiB, verifier RSS ≈ 3.5 MiB, 无僵尸
+scripts/run_e2e.sh : ==> ALL CHECKS PASSED
 ```

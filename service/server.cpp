@@ -16,9 +16,22 @@
 //   POST /api/v1/install                {delay, table:[...], target:[...]}
 //         direct install of an active table (bench / fixture setup)
 //
+// Table-guard verification (new; original endpoints/library unchanged):
+//   POST /api/v1/guard/verify           compile params + 1..8 verify delays,
+//                                         optional pause before last gear and
+//                                         a gear that raises a real SIGABRT
+//   GET  /api/v1/guard/status[?job_id=] state, both PIDs, detached parent PID,
+//                                         per-gear loads/errors, exit/signal
+//   POST /api/v1/guard/resume           release a pre-final-gear pause
+//
 // The service keeps all state in a single pulse::TableService guarded by a
-// mutex; it is intentionally single-process and suitable for Docker Compose.
+// mutex; guarded verification runs in a detached process spawned through the
+// pulse_guard ELF launcher, so in-flight verification never blocks the
+// original endpoints and the in-use table stays visible until a fully
+// verified candidate is installed.
 
+#include "guard_manager.h"
+#include "http_util.h"
 #include "pulse_solver.h"
 
 #include <arpa/inet.h>
@@ -42,149 +55,20 @@ namespace {
 
 std::mutex g_mu;
 pulse::TableService g_service;
-
-// ---------- minimal JSON helpers ----------
-
-struct Json {
-    // Tiny recursive JSON value: object as ordered vector of pairs is overkill;
-    // we only need to extract numeric/array fields from request bodies.
-};
-
-// Find `"key"` followed by ':' and return the substring starting at the value.
-bool findValue(const std::string& body, const std::string& key,
-               size_t& pos) {
-    std::string pat = "\"" + key + "\"";
-    size_t k = body.find(pat);
-    while (k != std::string::npos) {
-        size_t p = k + pat.size();
-        while (p < body.size() && std::isspace((unsigned char)body[p])) ++p;
-        if (p < body.size() && body[p] == ':') {
-            ++p;
-            while (p < body.size() && std::isspace((unsigned char)body[p])) ++p;
-            pos = p;
-            return true;
-        }
-        k = body.find(pat, k + 1);
-    }
-    return false;
-}
-
-long long parseNumberAt(const std::string& body, size_t p, bool& ok) {
-    size_t i = p;
-    if (i < body.size() && (body[i] == '-' || body[i] == '+')) ++i;
-    size_t start = i;
-    while (i < body.size() && std::isdigit((unsigned char)body[i])) ++i;
-    if (i == start) { ok = false; return 0; }
-    ok = true;
-    return std::strtoll(body.substr(p, i - p).c_str(), nullptr, 10);
-}
-
-bool getInt(const std::string& body, const std::string& key, long long& out) {
-    size_t p;
-    if (!findValue(body, key, p)) return false;
-    bool ok;
-    long long v = parseNumberAt(body, p, ok);
-    if (!ok) return false;
-    out = v;
-    return true;
-}
-
-// Read the first present integer field among several aliases.
-bool getIntAny(const std::string& body, std::initializer_list<const char*> keys,
-               long long& out) {
-    for (const char* k : keys) {
-        if (getInt(body, k, out)) return true;
-    }
-    return false;
-}
-
-// Extract an integer array for key; returns false if absent.
-bool getIntArray(const std::string& body, const std::string& key,
-                 std::vector<int>& out);
-
-// Read the first present integer-array field among several aliases.
-bool getIntArrayAny(const std::string& body,
-                    std::initializer_list<const char*> keys,
-                    std::vector<int>& out) {
-    for (const char* k : keys) {
-        std::vector<int> tmp;
-        if (getIntArray(body, k, tmp) && !tmp.empty()) { out = std::move(tmp); return true; }
-    }
-    // A target may legitimately be all zeros but the array is still present;
-    // getIntArray returns true with an empty vector only on parse failure, so
-    // retry allowing empty via direct presence check.
-    for (const char* k : keys) {
-        size_t p;
-        if (findValue(body, k, p) && p < body.size() && body[p] == '[') {
-            std::vector<int> tmp;
-            if (getIntArray(body, k, tmp)) { out = std::move(tmp); return true; }
-        }
-    }
-    return false;
-}
-
-// Extract an integer array for key; returns false if absent.
-bool getIntArray(const std::string& body, const std::string& key,
-                 std::vector<int>& out) {
-    size_t p;
-    if (!findValue(body, key, p)) return false;
-    if (p >= body.size() || body[p] != '[') return false;
-    size_t i = p + 1;
-    while (i < body.size() && body[i] != ']') {
-        while (i < body.size() &&
-               (std::isspace((unsigned char)body[i]) || body[i] == ',')) ++i;
-        if (i < body.size() && body[i] == ']') break;
-        bool ok;
-        long long v = parseNumberAt(body, i, ok);
-        if (!ok) return false;
-        out.push_back((int)v);
-        while (i < body.size() && body[i] != ',' && body[i] != ']') ++i;
-        if (i < body.size() && body[i] == ',') ++i;
-    }
-    return true;
-}
-
-std::string jsonEscape(const std::string& s) {
-    std::string o;
-    for (char c : s) {
-        switch (c) {
-            case '"': o += "\\\""; break;
-            case '\\': o += "\\\\"; break;
-            case '\n': o += "\\n"; break;
-            case '\r': o += "\\r"; break;
-            case '\t': o += "\\t"; break;
-            default: o += c;
-        }
-    }
-    return o;
-}
-
-std::string intArrayJson(const std::vector<int>& v) {
-    std::string o = "[";
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (i) o += ",";
-        o += std::to_string(v[i]);
-    }
-    o += "]";
-    return o;
-}
-
-std::string doubleArrayJson(const std::vector<double>& v) {
-    std::ostringstream os;
-    os << "[";
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (i) os << ",";
-        os << std::fixed;
-        os.precision(6);
-        os << v[i];
-    }
-    os << "]";
-    return os.str();
-}
-
-std::string statusJson(pulse::Status st) { return pulse::statusName(st); }
+pulseguard::GuardManager g_guard(&g_service, &g_mu);
 
 // ---------- request handlers ----------
+
+using httputil::doubleArrayJson;
+using httputil::getBoolAny;
+using httputil::getInt;
+using httputil::getIntAny;
+using httputil::getIntArray;
+using httputil::getIntArrayAny;
+using httputil::intArrayJson;
+using httputil::jsonEscape;
+
+std::string statusJson(pulse::Status st) { return pulse::statusName(st); }
 
 std::string handleHealth() {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -233,6 +117,7 @@ std::string handleCompile(const std::string& body) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         res = g_service.compile(req);
+        if (res.applied) g_guard.bumpGeneration();
     }
     std::ostringstream o;
     o << "{\"status\":\"" << statusJson(res.status) << "\","
@@ -285,6 +170,7 @@ std::string handleInstall(const std::string& body) {
     {
         std::lock_guard<std::mutex> lk(g_mu);
         ok = g_service.installActive((int)delay, table, target);
+        if (ok) g_guard.bumpGeneration();
     }
     if (!ok) return "{\"status\":\"invalid\",\"message\":\"bad install parameters\"}";
     std::ostringstream o;
@@ -292,13 +178,105 @@ std::string handleInstall(const std::string& body) {
     return o.str();
 }
 
+// ---------- table-guard verification handlers ----------
+
+std::string handleGuardVerify(const std::string& body) {
+    long long delay = 1, period = 0, range = 1000;
+    getIntAny(body, {"delay", "tau", "branch_delay", "one_way_delay",
+                     "delay_beats"},
+              delay);
+    getIntAny(body, {"period", "n", "period_beats", "period_len"}, period);
+    getIntAny(body, {"range_mv", "range", "symmetric_range",
+                     "symmetric_range_mv", "rangeMv", "limit_mv",
+                     "peak_limit"},
+              range);
+    std::vector<int> target;
+    if (!getIntArrayAny(body, {"target", "targets", "target_mv", "waveform",
+                               "load_target", "desired"},
+                        target)) {
+        return "{\"status\":\"invalid\",\"spawned\":false,\"applied\":false,"
+               "\"message\":\"missing target array\"}";
+    }
+
+    std::vector<int> gears;
+    if (!getIntArrayAny(body,
+                        {"verify_delays", "delays", "verify_delay",
+                         "check_delays", "gears"},
+                        gears)) {
+        return "{\"status\":\"invalid\",\"spawned\":false,\"applied\":false,"
+               "\"message\":\"verify_delays must contain 1..8 branch delays\"}";
+    }
+    if (gears.empty() || gears.size() > 8) {
+        return "{\"status\":\"invalid\",\"spawned\":false,\"applied\":false,"
+               "\"message\":\"verify_delays must contain 1..8 entries\"}";
+    }
+    for (int d : gears) {
+        if (d < pulse::MIN_DELAY || d > pulse::MAX_DELAY) {
+            return "{\"status\":\"invalid\",\"spawned\":false,\"applied\":false,"
+                   "\"message\":\"each verify delay must be in [1,32] beats\"}";
+        }
+    }
+
+    bool pause_before_last = false;
+    getBoolAny(body, {"pause_before_last", "pauseBeforeLast", "pause",
+                      "gate_before_last", "hold_before_last"},
+               pause_before_last);
+
+    long long abort_at_gear = 0;
+    getIntAny(body, {"abort_at_gear", "abortGear", "abort_gear",
+                     "sigabrt_at_gear", "crash_at_gear"},
+              abort_at_gear);
+    if (abort_at_gear < 0 || abort_at_gear > (long long)gears.size()) {
+        return "{\"status\":\"invalid\",\"spawned\":false,\"applied\":false,"
+               "\"message\":\"abort_at_gear must be in [0, number of gears]\"}";
+    }
+
+    pulse::CompileRequest req;
+    req.delay = (int)delay;
+    req.target = target;
+    req.period = period > 0 ? (int)period : (int)target.size();
+    req.range_mv = (int)range;
+
+    int http_status = 200;
+    // Stateless compile inside the manager; the in-use table is untouched.
+    return g_guard.startVerification(req, gears, pause_before_last,
+                                    (int)abort_at_gear, http_status);
+}
+
+std::string handleGuardStatus(const std::string& query) {
+    std::string id;
+    size_t p = query.find("job_id=");
+    if (p != std::string::npos) {
+        id = query.substr(p + 7);
+        size_t amp = id.find('&');
+        if (amp != std::string::npos) id = id.substr(0, amp);
+    }
+    int http_status = 200;
+    return g_guard.status(id, http_status);
+}
+
+std::string handleGuardResume(const std::string& body) {
+    std::string id;
+    size_t p;
+    if (httputil::findValue(body, "job_id", p) && body[p] == '"') {
+        size_t end = body.find('"', p + 1);
+        if (end != std::string::npos) id = body.substr(p + 1, end - p - 1);
+    }
+    int http_status = 200;
+    return g_guard.resume(id, http_status);
+}
+
 std::string handleRoot() {
     return "{\"service\":\"pulse-table-compiler\","
            "\"endpoints\":[\"GET /healthz\",\"GET /api/v1/active\","
            "\"POST /api/v1/compile\",\"POST /api/v1/query\","
-           "\"POST /api/v1/install\"],"
+           "\"POST /api/v1/install\","
+           "\"POST /api/v1/guard/verify\","
+           "\"GET /api/v1/guard/status\","
+           "\"POST /api/v1/guard/resume\"],"
            "\"spec\":\"three 50ohm T-junction, open stub, q=2*tau periodic "
-           "steady state, integer mV drive, tolerance 0.01 mV\"}";
+           "steady state, integer mV drive, tolerance 0.01 mV; guarded "
+           "verification via detached ELF launcher/worker\"}";
 }
 
 // ---------- HTTP plumbing ----------
@@ -310,6 +288,7 @@ std::string readHttpRequest(int fd) {
     // Read headers until \r\n\r\n.
     while (headerEnd == std::string::npos) {
         ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0 && errno == EINTR) continue;  // SIGCHLD reaping
         if (n <= 0) return "";
         raw.append(buf, (size_t)n);
         headerEnd = raw.find("\r\n\r\n");
@@ -332,6 +311,7 @@ std::string readHttpRequest(int fd) {
     while ((long long)body.size() < contentLength) {
         ssize_t n = ::recv(fd, buf, std::min<size_t>(sizeof(buf),
                                    (size_t)(contentLength - body.size())), 0);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         body.append(buf, (size_t)n);
     }
@@ -341,8 +321,12 @@ std::string readHttpRequest(int fd) {
     std::istringstream rl(requestLine);
     std::string method, path;
     rl >> method >> path;
+    std::string query;
     size_t qmark = path.find('?');
-    if (qmark != std::string::npos) path = path.substr(0, qmark);
+    if (qmark != std::string::npos) {
+        query = path.substr(qmark + 1);
+        path = path.substr(0, qmark);
+    }
 
     std::string responseBody;
     int statusCode = 200;
@@ -358,6 +342,12 @@ std::string readHttpRequest(int fd) {
             responseBody = handleQuery(body);
         else if (method == "POST" && path == "/api/v1/install")
             responseBody = handleInstall(body);
+        else if (method == "POST" && path == "/api/v1/guard/verify")
+            responseBody = handleGuardVerify(body);
+        else if (method == "GET" && path == "/api/v1/guard/status")
+            responseBody = handleGuardStatus(query);
+        else if (method == "POST" && path == "/api/v1/guard/resume")
+            responseBody = handleGuardResume(body);
         else {
             statusCode = 404;
             statusText = "Not Found";
@@ -417,10 +407,16 @@ int main(int argc, char** argv) {
         socklen_t clen = sizeof(caddr);
         int cfd = ::accept(lfd, (sockaddr*)&caddr, &clen);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                g_guard.poll();  // reap detached children promptly
+                continue;
+            }
             std::perror("accept");
             continue;
         }
+        // Reap finished launcher/verifier children before each request so
+        // status queries never observe a zombie.
+        g_guard.poll();
         // Handle one request per connection; the server is low-volume and the
         // bench/tests open fresh connections. Threading is unnecessary and
         // keeps RSS tiny (well under the 32 MiB solver budget).

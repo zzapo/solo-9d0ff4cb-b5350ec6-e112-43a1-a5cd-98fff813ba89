@@ -1,0 +1,26 @@
+# Table-compilation service for the pulse calibration fixture.
+#
+#   docker compose up --build
+#   curl -s http://127.0.0.1:8080/healthz
+#
+# The C++ solving library is built into the service binary; the same library
+# is linked directly by bench/pulse_bench (run `make bench`).
+services:
+  pulse-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pulse-table-compiler:latest
+    container_name: pulse-table-compiler
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    environment:
+      # Port the service listens on inside the container.
+      PORT: "8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      start_period: 2s
+      retries: 20

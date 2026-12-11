@@ -1,0 +1,22 @@
+# VCS / archives
+.git
+.gitignore
+
+# Local build artifacts (the image builds from source)
+build/
+*.o
+*.a
+*.so
+bench/pulse_bench
+service/pulse_service
+tests/test_solver
+
+# Scratch analysis directories and logs
+scratch/
+*.out
+*.log
+/tmp/
+
+# Python caches
+__pycache__/
+*.pyc

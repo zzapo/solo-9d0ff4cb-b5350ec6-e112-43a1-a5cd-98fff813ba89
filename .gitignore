@@ -1,0 +1,22 @@
+# Build outputs
+/build/
+*.o
+*.a
+*.so
+/bench/pulse_bench
+/service/pulse_service
+/tests/test_solver
+
+# Python
+__pycache__/
+*.pyc
+
+# Scratch analysis (not part of the deliverable)
+/scratch/
+*.out
+*.log
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
